@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger LineItem Tools (Unified)
 // @namespace    hw24.vtiger.lineitem.tools
-// @version      2.7.28
+// @version      2.7.30
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-lineitem-tools.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-lineitem-tools.user.js
 // @description  Unified LineItem tools: Meta Overlay, SN Reconciliation, Price Multiplier
@@ -922,20 +922,21 @@
     }
 
     function injectButtons(tr) {
-      if (tr.querySelector('.hw24-desc-btn')) return;
+      if (tr.querySelector('.hw24-row-buttons')) return;
       const ta = tr.querySelector('textarea[name*="comment"]') || tr.querySelector('textarea[id^="comment"]');
       if (!ta) return;
 
       const btnContainer = document.createElement('div');
+      btnContainer.className = 'hw24-row-buttons';
       btnContainer.style.cssText = 'margin-top:6px;display:flex;gap:6px;';
 
-      const stdBtn = document.createElement('button');
-      stdBtn.type = 'button';
-      stdBtn.className = 'hw24-desc-btn';
-      stdBtn.textContent = '🔍 Prüfen';
-      stdBtn.title = 'Zeigt Vorschau der korrigierten Description (S/N-Format, Datumsformat)';
-      stdBtn.style.cssText = 'padding:4px 8px;font-size:11px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:4px;cursor:pointer;color:#475569;';
-      stdBtn.onclick = e => { e.preventDefault(); e.stopPropagation(); openStandardizer(tr, ta); };
+      const dateBtn = document.createElement('button');
+      dateBtn.type = 'button';
+      dateBtn.className = 'hw24-date-btn';
+      dateBtn.textContent = '📅 Datum';
+      dateBtn.title = 'Service Start & Ende nur für diese Position setzen (mit Laufzeitprüfung)';
+      dateBtn.style.cssText = 'padding:4px 8px;font-size:11px;background:#d1fae5;border:1px solid #10b981;border-radius:4px;cursor:pointer;color:#047857;';
+      dateBtn.onclick = e => { e.preventDefault(); e.stopPropagation(); runDateForRow(tr); };
 
       const refreshBtn = document.createElement('button');
       refreshBtn.type = 'button';
@@ -962,7 +963,7 @@
       vpMultBtn.style.cssText = 'padding:4px 8px;font-size:11px;background:#fef3c7;border:1px solid #f59e0b;border-radius:4px;cursor:pointer;color:#92400e;font-weight:bold;';
       vpMultBtn.onclick = e => { e.preventDefault(); e.stopPropagation(); runUnitPriceMultiplier(tr); };
 
-      btnContainer.append(stdBtn, refreshBtn, ekMultBtn, vpMultBtn);
+      btnContainer.append(dateBtn, refreshBtn, ekMultBtn, vpMultBtn);
       ta.after(btnContainer);
     }
 
@@ -1031,7 +1032,7 @@
       globalDateBtn.id = 'hw24-global-date';
       globalDateBtn.type = 'button';
       globalDateBtn.innerHTML = '📅 Globales Datum';
-      globalDateBtn.title = 'Service Start & Ende für alle Positionen setzen';
+      globalDateBtn.title = 'Service Start & Ende für alle Positionen setzen (mit Laufzeitprüfung)';
       globalDateBtn.style.cssText = btnStyle + 'background:#10b981;color:#fff;';
       globalDateBtn.onmouseenter = () => globalDateBtn.style.background = '#059669';
       globalDateBtn.onmouseleave = () => globalDateBtn.style.background = '#10b981';
@@ -1138,38 +1139,95 @@
       return `${String(d.getDate()).padStart(2,'0')}.${String(d.getMonth()+1).padStart(2,'0')}.${d.getFullYear()}`;
     }
 
-    function getOneYearLater(dateStr) {
+    function getServiceEndForDuration(dateStr, months) {
       const [dd, mm, yyyy] = dateStr.split('.').map(Number);
-      const date = new Date(yyyy + 1, mm - 1, dd - 1);
+      const date = new Date(yyyy, mm - 1, dd);
+      date.setMonth(date.getMonth() + months);
+      date.setDate(date.getDate() - 1);
       return `${String(date.getDate()).padStart(2,'0')}.${String(date.getMonth()+1).padStart(2,'0')}.${date.getFullYear()}`;
+    }
+
+    function getDescriptionDurationMonths(desc) {
+      const match = desc.match(/^[ \t]*duration in months[ \t]*:[ \t]*(\d{1,3})[ \t]*(?:months?|monate)?[ \t]*\r?$/im);
+      return match && Number(match[1]) > 0 ? Number(match[1]) : null;
     }
 
     function updateServiceDates(desc, startDate, endDate) {
       let result = desc;
 
       // Service Start ersetzen oder hinzufügen
-      if (/Service\s*Start\s*:/i.test(result)) {
-        result = result.replace(/Service\s*Start\s*:\s*[^\n\r]*/i, `Service Start: ${startDate}`);
+      if (/^[ \t]*Service[ \t]*Start[ \t]*:/im.test(result)) {
+        result = result.replace(/^[ \t]*Service[ \t]*Start[ \t]*:[^\n\r]*/gim, `Service Start: ${startDate}`);
       } else {
         result += `\nService Start: ${startDate}`;
       }
 
       // Service Ende ersetzen oder hinzufügen (beide Varianten prüfen)
-      const hasEnglish = /Service\s*End\s*:/i.test(result);
-      const hasGerman = /Service\s*Ende\s*:/i.test(result);
+      const hasEnglish = /^[ \t]*Service[ \t]*End[ \t]*:/im.test(result);
+      const hasGerman = /^[ \t]*Service[ \t]*Ende[ \t]*:/im.test(result);
 
-      if (hasEnglish && !hasGerman) {
-        result = result.replace(/Service\s*End\s*:\s*[^\n\r]*/i, `Service End: ${endDate}`);
-      } else if (hasGerman) {
-        result = result.replace(/Service\s*Ende\s*:\s*[^\n\r]*/i, `Service Ende: ${endDate}`);
-      } else {
+      if (hasEnglish) {
+        result = result.replace(/^[ \t]*Service[ \t]*End[ \t]*:[^\n\r]*/gim, `Service End: ${endDate}`);
+      }
+      if (hasGerman) {
+        result = result.replace(/^[ \t]*Service[ \t]*Ende[ \t]*:[^\n\r]*/gim, `Service Ende: ${endDate}`);
+      }
+      if (!hasEnglish && !hasGerman) {
         result += `\nService Ende: ${endDate}`;
       }
 
       return result;
     }
 
+    function runDateForRow(tr) {
+      const ta = tr.querySelector('textarea[name*="comment"]') || tr.querySelector('textarea[id^="comment"]');
+      if (!ta) return;
+      const months = getDescriptionDurationMonths(ta.value);
+      if (months === null) {
+        alert('Datum nicht übernommen: Keine gültige "Duration in months" in dieser Produktbeschreibung. Bitte zuerst die Laufzeit ergänzen.');
+        return;
+      }
+
+      const match = ta.value.match(/^[ \t]*Service[ \t]*Start[ \t]*:[ \t]*([^\r\n]*)/im);
+      const currentStart = match ? match[1].trim() : '';
+      const startDate = prompt(`Service Start für diese Position (${months} Monate, DD.MM.YYYY):`,
+        isValidDDMMYYYY(currentStart) ? currentStart : getTodayFormatted());
+      if (!startDate) return;
+      if (!isValidDDMMYYYY(startDate)) {
+        alert('Ungültiges Datumsformat. Bitte DD.MM.YYYY verwenden.');
+        return;
+      }
+
+      const expectedEnd = getServiceEndForDuration(startDate, months);
+      const endDate = prompt(`Service Ende für diese Position (${months} Monate, DD.MM.YYYY):`, expectedEnd);
+      if (!endDate) return;
+      if (!isValidDDMMYYYY(endDate)) {
+        alert('Ungültiges Datumsformat. Bitte DD.MM.YYYY verwenden.');
+        return;
+      }
+      if (endDate !== expectedEnd) {
+        alert(`Datum nicht übernommen: ${months} Monate ab ${startDate} ergeben das Enddatum ${expectedEnd}.\nEingegeben: ${endDate}.\nDie Position wurde nicht geändert.`);
+        return;
+      }
+
+      ta.value = updateServiceDates(ta.value, startDate, endDate);
+      fire(ta);
+      refreshBadgeForRow(tr);
+    }
+
     function runGlobalDate(toolbar) {
+      const tbl = document.querySelector('#lineItemTab');
+      if (!tbl) return;
+      const rows = [...tbl.querySelectorAll('tr.lineItemRow[id^="row"],tr.inventoryRow')];
+      const positions = rows.map((tr, index) => {
+        const ta = tr.querySelector('textarea[name*="comment"]') || tr.querySelector('textarea[id^="comment"]');
+        return { tr, ta, number: index + 1, months: ta ? getDescriptionDurationMonths(ta.value) : null };
+      }).filter(position => position.ta);
+      if (!positions.length) {
+        alert('Keine Produktbeschreibungen gefunden.');
+        return;
+      }
+
       const startDate = prompt('Service Start Datum (DD.MM.YYYY):', getTodayFormatted());
       if (!startDate) return;
       if (!isValidDDMMYYYY(startDate)) {
@@ -1177,23 +1235,35 @@
         return;
       }
 
-      const endDate = prompt('Service Ende Datum (DD.MM.YYYY):', getOneYearLater(startDate));
+      const durations = new Set(positions.map(position => position.months));
+      const commonDuration = durations.size === 1 ? positions[0].months : null;
+      const endDate = prompt('Service Ende Datum (DD.MM.YYYY):', commonDuration ? getServiceEndForDuration(startDate, commonDuration) : '');
       if (!endDate) return;
       if (!isValidDDMMYYYY(endDate)) {
         alert('Ungültiges Datumsformat. Bitte DD.MM.YYYY verwenden.');
         return;
       }
 
-      const tbl = document.querySelector('#lineItemTab');
-      if (!tbl) return;
+      // Alle Positionen prüfen, bevor auch nur eine Beschreibung geändert wird.
+      const issues = [];
+      positions.forEach(({ number, months }) => {
+        if (months === null) {
+          issues.push(`Position ${number}: Keine gültige "Duration in months" in der Produktbeschreibung; Laufzeit nicht prüfbar.`);
+          return;
+        }
+        const expectedEnd = getServiceEndForDuration(startDate, months);
+        if (endDate !== expectedEnd) {
+          issues.push(`Position ${number}: ${months} Monate ab ${startDate} → erwartetes Ende ${expectedEnd}.`);
+        }
+      });
+      if (issues.length) {
+        alert(`Globales Datum wurde nicht übernommen. Keine Position wurde geändert.\n\nGewählter Zeitraum: ${startDate} bis ${endDate}\n\n${issues.join('\n')}\n\nBitte Laufzeiten bzw. Datumsangaben prüfen. Bei unterschiedlichen Laufzeiten die Enddaten pro Position setzen.`);
+        return;
+      }
 
-      const rows = [...tbl.querySelectorAll('tr.lineItemRow[id^="row"],tr.inventoryRow')];
       let count = 0;
 
-      rows.forEach(tr => {
-        const ta = tr.querySelector('textarea[name*="comment"]') || tr.querySelector('textarea[id^="comment"]');
-        if (!ta) return;
-
+      positions.forEach(({ tr, ta }) => {
         const before = ta.value;
         ta.value = updateServiceDates(ta.value, startDate, endDate);
         if (before !== ta.value) count++;
