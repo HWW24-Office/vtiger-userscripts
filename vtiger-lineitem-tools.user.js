@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger LineItem Tools (Unified)
 // @namespace    hw24.vtiger.lineitem.tools
-// @version      2.7.30
+// @version      2.7.31
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-lineitem-tools.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-lineitem-tools.user.js
 // @description  Unified LineItem tools: Meta Overlay, SN Reconciliation, Price Multiplier
@@ -84,12 +84,13 @@
 
   const metaCache = new Map();
 
-  async function fetchMeta(url) {
+  async function fetchMeta(url, refresh = false) {
     if (!url) return {};
-    if (metaCache.has(url)) return metaCache.get(url);
+    if (!refresh && metaCache.has(url)) return metaCache.get(url);
 
     try {
       const r = await fetch(url, { credentials: 'same-origin' });
+      if (!r.ok) return {};
       const h = await r.text();
       const dp = new DOMParser().parseFromString(h, 'text/html');
 
@@ -150,7 +151,7 @@
         productName: productName,
         vendor: getVal('vendor'),
         sla: getVal('sla'),
-        duration: getVal('duration'),
+        duration: getVal('duration in months') || getVal('duration') || getVal('laufzeit'),
         country: getVal('country'),
         purchaseCost: toNum(pcRaw),
         listenpreis: isListenpreis
@@ -163,9 +164,9 @@
     }
   }
 
-  async function fetchMetaById(productId) {
+  async function fetchMetaById(productId, refresh = false) {
     if (!productId) return {};
-    return fetchMeta(`index.php?module=Products&view=Detail&record=${productId}`);
+    return fetchMeta(`index.php?module=Products&view=Detail&record=${encodeURIComponent(productId)}`, refresh);
   }
 
   /* ═══════════════════════════════════════════════════════════════════════════
@@ -936,7 +937,13 @@
       dateBtn.textContent = '📅 Datum';
       dateBtn.title = 'Service Start & Ende nur für diese Position setzen (mit Laufzeitprüfung)';
       dateBtn.style.cssText = 'padding:4px 8px;font-size:11px;background:#d1fae5;border:1px solid #10b981;border-radius:4px;cursor:pointer;color:#047857;';
-      dateBtn.onclick = e => { e.preventDefault(); e.stopPropagation(); runDateForRow(tr); };
+      dateBtn.onclick = async e => {
+        e.preventDefault(); e.stopPropagation();
+        dateBtn.disabled = true;
+        try { await runDateForRow(tr); }
+        catch (error) { alert('Datum Fehler: ' + error.message); }
+        finally { dateBtn.disabled = false; }
+      };
 
       const refreshBtn = document.createElement('button');
       refreshBtn.type = 'button';
@@ -1036,7 +1043,12 @@
       globalDateBtn.style.cssText = btnStyle + 'background:#10b981;color:#fff;';
       globalDateBtn.onmouseenter = () => globalDateBtn.style.background = '#059669';
       globalDateBtn.onmouseleave = () => globalDateBtn.style.background = '#10b981';
-      globalDateBtn.onclick = () => runGlobalDate(toolbar);
+      globalDateBtn.onclick = async () => {
+        globalDateBtn.disabled = true;
+        try { await runGlobalDate(toolbar); }
+        catch (error) { alert('Globales Datum Fehler: ' + error.message); }
+        finally { globalDateBtn.disabled = false; }
+      };
 
       // EK × Faktor Button (global) - ehemals "HW24 Preis × / Faktor"
       const ekMultBtn = document.createElement('button');
@@ -1147,9 +1159,30 @@
       return `${String(date.getDate()).padStart(2,'0')}.${String(date.getMonth()+1).padStart(2,'0')}.${date.getFullYear()}`;
     }
 
-    function getDescriptionDurationMonths(desc) {
-      const match = desc.match(/^[ \t]*duration in months[ \t]*:[ \t]*(\d{1,3})[ \t]*(?:months?|monate)?[ \t]*\r?$/im);
+    function parseProductDurationMonths(value) {
+      const match = S(value).match(/^(\d{1,3})(?:[.,]0+)?(?:\s*(?:months?|monate?))?$/i);
       return match && Number(match[1]) > 0 ? Number(match[1]) : null;
+    }
+
+    function getDateProductId(tr) {
+      return S(tr.querySelector('input[name^="hdnProductId"]')?.value);
+    }
+
+    async function loadDateProductDurations(positions) {
+      const durations = new Map();
+      for (const position of positions) {
+        const id = position.productId;
+        if (!durations.has(id)) {
+          const meta = id ? await fetchMetaById(id, true) : {};
+          durations.set(id, parseProductDurationMonths(meta.duration));
+        }
+        position.months = durations.get(id);
+      }
+      if (positions.some(p => getDateProductId(p.tr) !== p.productId || p.ta.value !== p.description || !p.tr.isConnected)) {
+        alert('Positionen wurden während des Produktabrufs geändert. Bitte den Datum-Button erneut anklicken. Es wurden keine Datumsangaben übernommen.');
+        return false;
+      }
+      return true;
     }
 
     function updateServiceDates(desc, startDate, endDate) {
@@ -1179,12 +1212,14 @@
       return result;
     }
 
-    function runDateForRow(tr) {
+    async function runDateForRow(tr) {
       const ta = tr.querySelector('textarea[name*="comment"]') || tr.querySelector('textarea[id^="comment"]');
       if (!ta) return;
-      const months = getDescriptionDurationMonths(ta.value);
+      const position = { tr, ta, productId: getDateProductId(tr), description: ta.value };
+      if (!await loadDateProductDurations([position])) return;
+      const months = position.months;
       if (months === null) {
-        alert('Datum nicht übernommen: Keine gültige "Duration in months" in dieser Produktbeschreibung. Bitte zuerst die Laufzeit ergänzen.');
+        alert(`Datum nicht übernommen: Die Laufzeit (Duration in months) konnte aus dem verknüpften Produkt ${position.productId || '(nicht ausgewählt)'} nicht geladen werden oder ist ungültig. Bitte die Laufzeit im Produkt prüfen.`);
         return;
       }
 
@@ -1215,16 +1250,24 @@
       refreshBadgeForRow(tr);
     }
 
-    function runGlobalDate(toolbar) {
+    async function runGlobalDate(toolbar) {
       const tbl = document.querySelector('#lineItemTab');
       if (!tbl) return;
       const rows = [...tbl.querySelectorAll('tr.lineItemRow[id^="row"],tr.inventoryRow')];
       const positions = rows.map((tr, index) => {
         const ta = tr.querySelector('textarea[name*="comment"]') || tr.querySelector('textarea[id^="comment"]');
-        return { tr, ta, number: index + 1, months: ta ? getDescriptionDurationMonths(ta.value) : null };
+        return { tr, ta, number: index + 1, productId: getDateProductId(tr), description: ta?.value };
       }).filter(position => position.ta);
       if (!positions.length) {
         alert('Keine Produktbeschreibungen gefunden.');
+        return;
+      }
+      if (!await loadDateProductDurations(positions)) return;
+      const missing = positions.filter(position => position.months === null);
+      if (missing.length) {
+        alert('Globales Datum wurde nicht übernommen. Die Produktlaufzeit konnte nicht geladen werden oder ist ungültig:\n\n'
+          + missing.map(p => `Position ${p.number}: Produkt ${p.productId || '(nicht ausgewählt)'}`).join('\n')
+          + '\n\nBitte Duration in months im jeweiligen Produkt prüfen. Keine Position wurde geändert.');
         return;
       }
 
@@ -1247,10 +1290,6 @@
       // Alle Positionen prüfen, bevor auch nur eine Beschreibung geändert wird.
       const issues = [];
       positions.forEach(({ number, months }) => {
-        if (months === null) {
-          issues.push(`Position ${number}: Keine gültige "Duration in months" in der Produktbeschreibung; Laufzeit nicht prüfbar.`);
-          return;
-        }
         const expectedEnd = getServiceEndForDuration(startDate, months);
         if (endDate !== expectedEnd) {
           issues.push(`Position ${number}: ${months} Monate ab ${startDate} → erwartetes Ende ${expectedEnd}.`);
