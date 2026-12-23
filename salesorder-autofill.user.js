@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger SalesOrder Helper Button
 // @namespace    hw24.salesorder.helper
-// @version      1.5.2
+// @version      1.5.3
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/salesorder-autofill.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/salesorder-autofill.user.js
 // @description  Autofill für POP, Status, Reverse Charge & Produktdaten
@@ -274,7 +274,18 @@
         const date = parseDateOrNull(line[1]);
         return !date || fmt(date) !== fmt(expectedEnd);
       });
-      if(!end || mismatch){
+      // Bewusst abweichende, gültige Enddaten können pro Position beibehalten werden.
+      const canKeepEnd = end && end >= start && endLines.every(line => {
+        const date = parseDateOrNull(line[1]);
+        return date && fmt(date) === fmt(end);
+      });
+      const keepEnd = mismatch && canKeepEnd && confirm(
+        `SO Auto-Fill – Position ${index+1}:\n${duration} Monate ab ${fmt(start)} ergeben das Enddatum ${fmt(expectedEnd)}.\nVorhandenes Enddatum: ${fmt(end)}.\n\nDas vorhandene Enddatum bewusst beibehalten?\nOK = ${fmt(end)} beibehalten\nAbbrechen = auf ${fmt(expectedEnd)} korrigieren`
+      );
+      if(keepEnd){
+        durationNotes.push(`Position ${index+1}: Abweichendes Enddatum ${fmt(end)} ausdrücklich beibehalten (laut Produktlaufzeit: ${fmt(expectedEnd)}).`);
+      }
+      if(!end || (mismatch && !keepEnd)){
         if(mismatch){
           durationNotes.push(`Position ${index+1} (${duration} Monate ab ${fmt(start)}): Service-Enddatum ${endLines.map(line => T(line[1]) || '(leer)').join(' / ')} → ${fmt(expectedEnd)} korrigiert.`);
         }
@@ -354,7 +365,7 @@
     const btn=document.createElement("button");
     btn.id="hw24-helper-btn";
     btn.type="button";
-    btn.textContent="HW24 Auto-Fill";
+    btn.textContent="SO Auto-Fill";
     btn.style.cssText="margin-left:8px;background:#1f6feb;color:#fff;border:0;padding:6px 12px;border-radius:4px;cursor:pointer;";
     btn.onclick=async()=>{
       btn.disabled=true;
