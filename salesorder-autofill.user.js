@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger SalesOrder Helper Button
 // @namespace    hw24.salesorder.helper
-// @version      1.5.0
+// @version      1.5.1
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/salesorder-autofill.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/salesorder-autofill.user.js
 // @description  Autofill für POP, Status, Reverse Charge & Produktdaten
@@ -43,18 +43,20 @@
     const m=s.match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
     if(!m) return null;
     const d=new Date(m[3],m[2]-1,m[1]);
-    return isNaN(d) ? null : d;
+    return d.getFullYear() === Number(m[3]) && d.getMonth() === Number(m[2])-1
+      && d.getDate() === Number(m[1]) ? d : null;
   }
 
   function extractDurationMonths(txt){
-    const m = txt.match(/duration in months\s*:\s*(\d{1,3})/i);
-    return m ? parseInt(m[1],10) : 12;
+    const m = txt.match(/^[ \t]*duration in months[ \t]*:[ \t]*(\d{1,3})[ \t]*(?:months?|monate)?[ \t]*\r?$/im);
+    return m && Number(m[1]) > 0 ? Number(m[1]) : null;
   }
 
   function replaceLine(desc, label, value){
-    const rx = new RegExp(`(${label}\\s*:\\s*)(tba|dd\\.mm\\.yyyy|\\[[^\\]]+\\]|\\s*)`, "i");
+    const labelPattern = label.split(" ").join("[ \\t]*");
+    const rx = new RegExp(`(^[ \\t]*${labelPattern}[ \\t]*:[ \\t]*)[^\\r\\n]*`, "gim");
     return rx.test(desc)
-      ? desc.replace(rx, `$1${value}`)
+      ? desc.replace(rx, (_, prefix) => prefix + value)
       : desc + `\n${label}: ${value}`;
   }
 
@@ -218,16 +220,18 @@
     if(!rows.length){ alert("Keine Positionen gefunden"); return; }
 
     let starts=[], ends=[], cnt=0;
+    const durationNotes = [];
     const fallbackStart = addBusinessDays(new Date(), 3);
 
-    for(const r of rows){
+    for(const [index, r] of rows.entries()){
       const ta=r.querySelector("textarea");
       if(!ta) continue;
 
       let desc=T(ta.value);
 
-      const ms=desc.match(/Service\s*Start\s*:\s*([^\r\n]+)/i);
-      const me=desc.match(/Service\s*(?:Ende|End)\s*:\s*([^\r\n]+)/i);
+      const ms=desc.match(/^[ \t]*Service[ \t]*Start[ \t]*:[ \t]*([^\r\n]*)/im);
+      const endLines=[...desc.matchAll(/^[ \t]*Service[ \t]*(?:Ende|End)[ \t]*:[ \t]*([^\r\n]*)/gim)];
+      const me=endLines[0];
 
       let start = ms ? parseDateOrNull(ms[1]) : null;
       const duration = extractDurationMonths(desc);
@@ -238,15 +242,28 @@
       }
 
       let end = me ? parseDateOrNull(me[1]) : null;
-      if(!end){
-        end = addMonthsMinusOneDay(start, duration);
+      const expectedEnd = addMonthsMinusOneDay(start, duration ?? 12);
+      if(duration === null){
+        durationNotes.push(`Position ${index+1}: Keine gültige "Duration in months"; Laufzeit nicht geprüft.`
+          + (!end ? ' Fehlendes/ungültiges Enddatum mit 12 Monaten ergänzt.' : ''));
+      }
+      const mismatch = duration !== null && endLines.some(line => {
+        const date = parseDateOrNull(line[1]);
+        return !date || fmt(date) !== fmt(expectedEnd);
+      });
+      if(!end || mismatch){
+        if(mismatch){
+          durationNotes.push(`Position ${index+1} (${duration} Monate ab ${fmt(start)}): Service-Enddatum ${endLines.map(line => T(line[1]) || '(leer)').join(' / ')} → ${fmt(expectedEnd)} korrigiert.`);
+        }
+        end = expectedEnd;
         // Prüfen welche Variante bereits existiert (Fix: doppeltes Service End vermeiden)
         const hasEnglish = /Service\s*End\s*:/i.test(desc);
         const hasGerman = /Service\s*Ende\s*:/i.test(desc);
 
-        if (hasEnglish && !hasGerman) {
+        if (hasEnglish) {
           desc = replaceLine(desc, "Service End", fmt(end));
-        } else {
+        }
+        if (hasGerman || !hasEnglish) {
           // Standard: Deutsche Version (auch wenn keine existiert)
           desc = replaceLine(desc, "Service Ende", fmt(end));
         }
@@ -259,6 +276,8 @@
       ends.push(end);
       cnt++;
     }
+
+    if(!cnt){ alert("Keine Produktbeschreibungen gefunden"); return; }
 
     const popStart = new Date(Math.min(...starts));
     const popEnd   = new Date(Math.max(...ends));
@@ -300,6 +319,7 @@
       `POP End: ${fmt(popEnd)}\n` +
       `First Service End: ${fmt(firstEnd)}` +
       sbInfo + "\n\n" +
+      (durationNotes.length ? "Laufzeitprüfung:\n" + durationNotes.join("\n") + "\n\n" : "") +
       "Produktbeschreibungen wurden aktualisiert.\n" +
       "Jetzt bitte manuell speichern."
     );
