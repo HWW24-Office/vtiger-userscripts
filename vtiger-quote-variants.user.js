@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger Quote Laufzeitvarianten
 // @namespace    hw24.vtiger.quote.variants
-// @version      1.0.0
+// @version      1.0.1
 // @description  Angebotsvarianten mit Produktlaufzeit, EK und dem VK der Quote erstellen
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-quote-variants.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-quote-variants.user.js
@@ -27,7 +27,11 @@
 
   // Keine stillschweigende Interpretation von z.B. "1.000" ohne bekanntes Dezimalzeichen.
   function moneyValue(raw, decimal = '') {
-    let value = S(raw).replace(/[\s\u00a0\u202f']/g, '');
+    // Detailansichten hängen z.B. " €" an; Edit-Felder enthalten meist nur die Zahl.
+    // Genau eine Währungsangabe am Anfang oder Ende entfernen, keine Zeichen mitten im Betrag.
+    const currency = '(?:\\p{Sc}|EUR|USD|GBP|CHF|CAD|AUD|JPY|CNY|SEK|NOK|DKK|PLN|CZK|HUF|RON)';
+    let value = S(raw).replace(new RegExp(`^${currency}\\s*|\\s*${currency}$`, 'iu'), '')
+      .replace(/[\s\u00a0\u202f']/g, '');
     if (!/^[+]?\d[\d.,]*$/.test(value)) throw new Error('Ungültiger Preis: ' + raw);
     if (decimal === ',' || decimal === '.') {
       const grouping = decimal === ',' ? '.' : ',';
