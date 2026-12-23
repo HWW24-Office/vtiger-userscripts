@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger Quote Laufzeitvarianten
 // @namespace    hw24.vtiger.quote.variants
-// @version      1.0.2
+// @version      1.0.3
 // @description  Angebotsvarianten mit Produktlaufzeit, EK und dem VK der Quote erstellen
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-quote-variants.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-quote-variants.user.js
@@ -192,6 +192,14 @@
   let busy = false;
   let applied = false;
   let allProductsView = '';
+  const productWorkers = new Set();
+
+  function closeProductWorker(worker) {
+    try {
+      if (!worker.win.closed) worker.win.close();
+      if (worker.win.closed) productWorkers.delete(worker);
+    } catch (error) { console.warn('[HW24 Varianten] Arbeitsfenster konnte nicht geschlossen werden:', error); }
+  }
 
   function urlFor(module, view, record, duplicate = false) {
     const url = new URL('index.php', location.href);
@@ -285,6 +293,47 @@
       .filter(row => row.querySelector('input[name^="hdnProductId"]')?.value && !row.classList.contains('deleted'));
   }
 
+  function quoteVersionField(form) {
+    const matches = new Set();
+    const isVersion = text => ['quoteversion', 'angebotsversion'].includes(norm(text).replace(/[\s_:*\-]/g, ''));
+    const add = field => {
+      if (field && form.contains(field) && field.matches('input:not([type="checkbox"]):not([type="radio"]), select')) matches.add(field);
+    };
+    for (const field of form.querySelectorAll('input, select')) {
+      if (isVersion(field.name) || isVersion(field.getAttribute('data-label')) || isVersion(field.getAttribute('aria-label'))) add(field);
+    }
+    for (const label of form.querySelectorAll('label, .fieldLabel')) {
+      if (!isVersion(label.textContent)) continue;
+      add(label.control);
+      if (label.htmlFor) add(form.ownerDocument.getElementById(label.htmlFor));
+      const cell = label.closest('td');
+      const container = cell?.nextElementSibling || label.nextElementSibling;
+      if (container?.matches('input, select')) add(container);
+      else if (container) {
+        const fields = container.querySelectorAll('input:not([type="hidden"]), select');
+        if (fields.length === 1) add(fields[0]);
+      }
+    }
+    if (matches.size !== 1) throw new Error('Das Feld „Quote Version“ konnte nicht eindeutig erkannt werden. Bitte Feldname/HTML des Eingabefelds bereitstellen.');
+    const field = [...matches][0];
+    if (field.disabled || (field.tagName === 'SELECT' && ![...field.options].some(option => option.value === '0'))) {
+      throw new Error('Das Feld „Quote Version“ kann nicht auf 0 gesetzt werden.');
+    }
+    return field;
+  }
+
+  function quoteCostFields(row, number) {
+    // Manche Installationen trennen den gespeicherten EK und dessen Anzeige.
+    const keyMatches = (field, display = false) => [field.name, field.id].some(key =>
+      (display ? /^(?:purchase_?cost|hdnPurchaseCost)\d*_display$/i : /^(?:purchase_?cost|hdnPurchaseCost)\d*$/i).test(key || ''));
+    const storage = [...row.querySelectorAll('input')].filter(field => keyMatches(field));
+    const displays = [...row.querySelectorAll('[id], input[name]')].filter(field => keyMatches(field, true));
+    if (!storage.length || storage.some(field => field.disabled || !field.name)) {
+      throw new Error(`Position ${number}: Das speicherbare Purchase-Cost-Feld konnte nicht erkannt werden. Bitte Feldname/HTML des EK-Felds bereitstellen.`);
+    }
+    return { storage, displays };
+  }
+
   function captureRows(form, decimal) {
     const rows = quoteRows(form);
     if (!rows.length) throw new Error('Keine Produktpositionen in der Angebotskopie gefunden.');
@@ -297,10 +346,13 @@
       const name = row.querySelector('input[id^="productName"], input[name^="productName"]');
       const description = row.querySelector('textarea[name*="comment"], textarea[id^="comment"]');
       if (!price || !quantity || !name || !description) throw new Error(`Position ${index + 1}: benötigte Angebotsfelder fehlen.`);
+      const cost = quoteCostFields(row, index + 1);
+      const oldCost = moneyValue(cost.storage[0].value, decimal);
+      if (cost.storage.some(field => moneyValue(field.value, decimal) !== oldCost)) throw new Error(`Position ${index + 1}: widersprüchliche Purchase-Cost-Felder.`);
       const fields = [...row.querySelectorAll('input, textarea, select')];
       const snapshot = fields.map(field => ({ field, value: field.value, checked: field.checked }));
       return { row, number: index + 1, id: S(idField.value), idField, price, quantity, name, description,
-        oldPrice: moneyValue(price.value, decimal), snapshot };
+        oldPrice: moneyValue(price.value, decimal), cost, oldCost, snapshot };
     });
   }
 
@@ -456,6 +508,8 @@
         const form = duplicateForm(document, 'Quotes');
         const decimal = selectedDecimal || inferQuoteDecimal(form);
         const lines = captureRows(form, decimal);
+        const versionField = quoteVersionField(form);
+        const oldVersion = versionField.value;
         const journal = journalFor(target);
         journal.checkBaseline(lines);
         const cache = new Map();
@@ -470,7 +524,7 @@
           groups.push({ source, candidates, choice: candidateChoice(candidates) });
         }
         assertUnchanged(form, lines);
-        plan = { target, decimal, selectedDecimal, updateDates: datesInput.checked, form, lines, groups, journal };
+        plan = { target, decimal, selectedDecimal, updateDates: datesInput.checked, form, lines, groups, journal, versionField, oldVersion };
         renderPlan(plan, preview);
         report('Vorschau bereit. Bei unterschiedlichen Listenpreis-EKs bitte ein Produkt auswählen.');
         apply.disabled = false;
@@ -486,6 +540,7 @@
       try {
         if (targetInput.value !== String(plan.target) || decimalInput.value !== plan.selectedDecimal || datesInput.checked !== plan.updateDates) throw new Error('Einstellungen geändert. Bitte die Vorschau neu erstellen.');
         assertUnchanged(plan.form, plan.lines);
+        if (!plan.versionField.isConnected || plan.versionField.value !== plan.oldVersion) throw new Error('Quote Version wurde geändert. Bitte die Vorschau neu erstellen.');
         for (const group of plan.groups) {
           if (!group.choice) throw new Error(`Bitte für ${group.source.name} ein Listenpreis-Produkt auswählen.`);
         }
@@ -495,6 +550,7 @@
           const win = window.open('about:blank', '_blank', 'popup=yes,width=1100,height=800');
           if (!win || win.closed) throw new Error('Produkt-Arbeitsfenster blockiert. Bitte Popups für VTiger zulassen und erneut „Variante übernehmen“ klicken.');
           worker = { win, uncertain: false };
+          productWorkers.add(worker);
           win.document.title = 'VTiger – Produktvarianten werden vorbereitet';
           win.document.body.textContent = 'Produktvarianten werden automatisch erstellt. Dieses Fenster bitte bis zum Abschluss geöffnet lassen. Die Angebotskopie bleibt im ursprünglichen Fenster.';
         }
@@ -520,18 +576,24 @@
           }
         }
         assertUnchanged(plan.form, plan.lines);
+        if (!plan.versionField.isConnected || plan.versionField.value !== plan.oldVersion) throw new Error('Quote Version wurde geändert. Bitte die Vorschau neu erstellen.');
         const changes = prepareQuoteChanges(plan);
         // Journal vor DOM-Änderungen schreiben: ein Reload darf Preise nicht nochmals multiplizieren.
         plan.journal.finish();
         applied = true;
-        applyQuoteChanges(changes);
-        report('Fertig: Produktzuordnungen, Quote-VKs und gewählte Service-Enddaten übernommen. Bitte Angebot prüfen und in VTiger speichern.');
+        applyQuoteChanges(changes, plan);
+        // Auch nach einer Wiederaufnahme noch offene Arbeitsfenster schließen.
+        for (const openWorker of productWorkers) closeProductWorker(openWorker);
+        const copies = new Set(plan.groups.filter(g => g.choice === 'clone').map(g => g.resolved.id)).size;
+        const message = `Fertig: ${copies} Produktkopie(n) erstellt bzw. aus diesem Vorgang übernommen.\n${plan.lines.length} Angebotsposition(en) mit Selling Price und Purchase Cost aktualisiert.\nQuote Version: 0.\n\nBitte das Angebot jetzt in VTiger speichern.`;
+        report(message);
         element('p', 'Verwendete Produkte: ' + plan.groups.map(g => `${g.source.id} → ${g.resolved.id}`).join(', '), preview);
+        alert(message);
       } catch (error) {
         report(error.message + ' Bereits gespeicherte Produktkopien werden beim Fortsetzen wiederverwendet.');
         apply.disabled = false;
       } finally {
-        if (worker && !worker.uncertain && !worker.win.closed) worker.win.close();
+        if (worker && !worker.uncertain) closeProductWorker(worker);
         busy = false; close.disabled = false; build.disabled = apply.disabled = applied; lockInputs(applied);
       }
     });
@@ -591,18 +653,16 @@
         [line.price, moneyText(scalePrice(line.oldPrice, source.months, plan.target), plan.decimal)],
         [line.description, adjustDescription(line.description.value, plan.target, plan.updateDates).text]];
       // Quote-EK pro Stück relativ anpassen: die Quote kann eine andere Währung haben.
-      const costField = line.row.querySelector('input[name^="purchaseCost"]');
-      if (costField) {
-        const oldCost = moneyValue(costField.value, plan.decimal);
-        if (source.cost === 0 && product.cost !== 0) throw new Error(`Position ${line.number}: EK-Umrechnung von 0 auf einen Listenpreis nicht bestimmbar. Bitte EK manuell klären.`);
-        const ratio = source.cost ? product.cost / source.cost : plan.target / source.months;
-        fields.push([costField, moneyText(oldCost * ratio, plan.decimal)]);
-      }
-      return { line, fields };
+      if (source.cost === 0 && product.cost !== 0) throw new Error(`Position ${line.number}: EK-Umrechnung von 0 auf einen Listenpreis nicht bestimmbar. Bitte EK manuell klären.`);
+      const ratio = source.cost ? product.cost / source.cost : plan.target / source.months;
+      const costValue = moneyText(line.oldCost * ratio, plan.decimal);
+      for (const costField of line.cost.storage) fields.push([costField, costValue]);
+      for (const display of line.cost.displays) if (display.tagName === 'INPUT') fields.push([display, costValue]);
+      return { line, fields, costValue };
     });
   }
 
-  function applyQuoteChanges(changes) {
+  function applyQuoteChanges(changes, plan) {
     for (const { fields } of changes) for (const [field, value] of fields) field.value = value;
     // Kein Product-Autocomplete auslösen: das würde den Produkt-VK in die Quote laden.
     for (const { line, fields } of changes) {
@@ -610,6 +670,24 @@
       delete line.price.dataset.hw24OrigUP;
       for (const [field] of fields) if (field !== line.idField && field !== line.name) fire(field);
       window.jQuery?.(line.price).trigger('focusout');
+    }
+    for (const { line, costValue } of changes) {
+      for (const display of line.cost.displays) {
+        if (display.tagName === 'INPUT') continue;
+        // Keine verschachtelten Formularelemente durch textContent entfernen.
+        const value = display.querySelector('.value') || display;
+        if (value.querySelector('input, select, textarea')) continue;
+        const oldText = value.textContent;
+        value.textContent = /\d/.test(oldText) ? oldText.replace(/\+?\d(?:[\d\s.,'\u00a0\u202f]*\d)?/, costValue) : costValue;
+      }
+    }
+    plan.versionField.value = '0';
+    fire(plan.versionField);
+    if (plan.versionField.value !== '0') throw new Error('VTiger hat Quote Version überschrieben. Bitte vor dem Speichern auf 0 setzen.');
+    for (const { line, fields } of changes) for (const [field, expected] of fields) {
+      const isMoney = field === line.price || line.cost.storage.includes(field) || line.cost.displays.includes(field);
+      const unchanged = isMoney ? moneyValue(field.value, plan.decimal) === moneyValue(expected, plan.decimal) : field.value === expected;
+      if (!unchanged) throw new Error(`VTiger hat das Feld ${field.name || field.id} bei der Übernahme verändert. Bitte vor dem Speichern prüfen.`);
     }
   }
 
