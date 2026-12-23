@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger Quote Laufzeitvarianten
 // @namespace    hw24.vtiger.quote.variants
-// @version      1.0.1
+// @version      1.0.2
 // @description  Angebotsvarianten mit Produktlaufzeit, EK und dem VK der Quote erstellen
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-quote-variants.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-quote-variants.user.js
@@ -338,13 +338,13 @@
     };
   }
 
-  async function cloneProduct(source, target, decimal, host, journal, report) {
+  async function cloneProduct(source, target, decimal, worker, journal, report) {
     const fingerprint = productFingerprint(source, target);
     const previous = journal.get(fingerprint);
     if (previous) {
       let id = previous.id;
       if (!id) {
-        id = prompt(`Der Speicherversuch für Produkt ${source.id} ist noch nicht eindeutig abgeschlossen.\nFalls die Kopie bereits gespeichert wurde, hier ihre neue Produkt-ID eingeben.\nFalls nicht: das unten angezeigte Produktformular fertigstellen. Es wird keine zweite Kopie automatisch angelegt.`, '');
+        id = prompt(`Der Speicherversuch für Produkt ${source.id} ist noch nicht eindeutig abgeschlossen.\nFalls die Kopie bereits gespeichert wurde, hier ihre neue Produkt-ID eingeben.\nFalls nicht: das separate Produktfenster prüfen. Es wird keine zweite Kopie automatisch angelegt.`, '');
         if (!id) throw new Error(`Produkt ${source.id}: Speichervorgang zuerst klären; noch keine Angebotspositionen geändert.`);
       }
       const product = await fetchProduct(S(id), decimal);
@@ -353,29 +353,32 @@
       return product;
     }
 
-    const frame = element('iframe', undefined, host);
-    frame.title = 'VTiger Produktkopie: ' + source.name;
-    frame.className = 'hw24-variant-product-frame';
-    // Außerhalb des sichtbaren Bereichs, aber gerendert: native VTiger-Validierung bleibt aktiv.
-    frame.style.cssText = 'position:fixed;left:-12000px;top:0;width:1100px;height:700px;';
-    frame.src = urlFor('Products', 'Edit', source.id, true).href;
-    let submitted = false;
+    // Ein echtes Top-Level-Fenster verwenden: VTiger kann eingebettete Formulare
+    // per Frame-Busting in die Angebotsansicht umleiten und den Ablauf zerstören.
+    const productWindow = worker?.win;
+    if (!productWindow || productWindow.closed) throw new Error('Das Produkt-Arbeitsfenster ist geschlossen. Bitte erneut übernehmen.');
+    const editURL = urlFor('Products', 'Edit', source.id, true);
+    productWindow.location.href = editURL.href;
     try {
       const start = Date.now();
       while (true) {
-        const doc = frame.contentDocument;
-        if (doc?.readyState === 'complete' && doc.querySelector('form#EditView, form[name="EditView"]')) break;
+        if (productWindow.closed) throw new Error('Produkt-Arbeitsfenster wurde geschlossen.');
+        const doc = productWindow.document;
+        const currentURL = new URL(productWindow.location.href);
+        if (currentURL.searchParams.get('module') === 'Products' && currentURL.searchParams.get('view') === 'Edit'
+          && currentURL.searchParams.get('record') === source.id && currentURL.searchParams.get('isDuplicate') === 'true'
+          && doc?.readyState === 'complete' && doc.querySelector('form#EditView, form[name="EditView"]')) break;
         if (Date.now() - start > 30000) throw new Error('Produktformular konnte nicht geladen werden.');
         await wait(150);
       }
-      const form = duplicateForm(frame.contentDocument, 'Products');
+      const form = duplicateForm(productWindow.document, 'Products');
       const duration = form.querySelector('input[name="cf_1203"]');
       const cost = form.querySelector('input[name="purchase_cost"]');
       const unitPrice = form.querySelector('input[name="unit_price"]');
       const save = form.querySelector('button[name="saveButton"], input[name="saveButton"], button[type="submit"]');
       if (!duration || !cost || !unitPrice || !save) throw new Error('Produktformular: Laufzeit, EK, VK oder Speichern-Button fehlt.');
       if (duration.disabled || duration.readOnly || cost.disabled || cost.readOnly || save.disabled) throw new Error('Produktformular ist noch nicht bereit oder Laufzeit/EK sind nicht bearbeitbar.');
-      const frameDecimal = getDecimal(frame.contentWindow) || decimal;
+      const frameDecimal = getDecimal(productWindow) || decimal;
       if (monthsValue(duration.value) !== source.months || roundMoney(moneyValue(cost.value, frameDecimal)) !== roundMoney(source.cost)) {
         throw new Error('Produktdaten haben sich seit der Vorschau geändert. Bitte neu planen.');
       }
@@ -383,32 +386,31 @@
       duration.value = String(target);
       cost.value = moneyText(scalePrice(source.cost, source.months, target), frameDecimal);
       for (const field of [duration, cost]) {
-        for (const type of ['input', 'change', 'blur']) field.dispatchEvent(new frame.contentWindow.Event(type, { bubbles: true }));
+        for (const type of ['input', 'change', 'blur']) field.dispatchEvent(new productWindow.Event(type, { bubbles: true }));
       }
       if (unitPrice.value !== originalUnitPrice) throw new Error('VTiger hat den Produkt-VK beim Ändern des EK verändert. Bitte das Produktformular prüfen.');
       if (!form.checkValidity()) throw new Error('Produktformular enthält nicht ausgefüllte Pflichtfelder. Bitte zuerst das Ausgangsprodukt vervollständigen.');
       journal.set(fingerprint, { status: 'pending', sourceId: source.id });
-      submitted = true;
+      worker.uncertain = true;
       report(`Produkt ${source.id}: Kopie wird mit ${target} Monaten gespeichert …`);
       save.click(); // Regulärer VTiger-Speicherweg inkl. JS, Währungsformatierung und CSRF.
       const savingSince = Date.now();
       while (Date.now() - savingSince < 60000) {
         await wait(250);
-        const url = new URL(frame.contentWindow.location.href);
+        if (productWindow.closed) throw new Error('Produktfenster während des Speicherns geschlossen. Speicherergebnis bitte prüfen.');
+        const url = new URL(productWindow.location.href);
         const newId = url.searchParams.get('record');
         if (url.searchParams.get('module') === 'Products' && url.searchParams.get('view') === 'Detail' && /^\d+$/.test(newId || '') && newId !== source.id) {
           journal.set(fingerprint, { id: newId, status: 'verify' });
           const product = await fetchProduct(newId, decimal);
           assertNewProduct(product, source, target);
           journal.set(fingerprint, { id: newId, status: 'saved' });
-          frame.remove();
+          worker.uncertain = false;
           return product;
         }
       }
-      throw new Error('Keine eindeutige Speicherbestätigung nach 60 Sekunden. Bitte das Produktformular unten prüfen.');
+      throw new Error('Keine eindeutige Speicherbestätigung nach 60 Sekunden. Bitte das separate Produktfenster prüfen.');
     } catch (error) {
-      frame.style.cssText = '';
-      if (!submitted) frame.remove();
       throw new Error(`Produkt ${source.id}: ${error.message}`);
     }
   }
@@ -438,7 +440,6 @@
     element('p', 'Quote-VK = bisheriger Positionspreis × Laufzeitfaktor. Produkt-VK, Mengen und Rabatte bleiben erhalten. Neue Produkte werden gespeichert; das Angebot speicherst du anschließend selbst.', box);
     const status = element('p', '', box); status.setAttribute('role', 'status');
     const preview = element('div', undefined, box);
-    const frames = element('div', undefined, box);
     const actions = element('div', undefined, box);
     let plan;
     const report = text => { status.textContent = text; };
@@ -481,11 +482,21 @@
       if (!plan || busy || applied) return;
       busy = true; build.disabled = apply.disabled = close.disabled = true;
       lockInputs(true);
+      let worker;
       try {
         if (targetInput.value !== String(plan.target) || decimalInput.value !== plan.selectedDecimal || datesInput.checked !== plan.updateDates) throw new Error('Einstellungen geändert. Bitte die Vorschau neu erstellen.');
         assertUnchanged(plan.form, plan.lines);
         for (const group of plan.groups) {
           if (!group.choice) throw new Error(`Bitte für ${group.source.name} ein Listenpreis-Produkt auswählen.`);
+        }
+        // Direkt im Klick-Ereignis öffnen, vor dem ersten await, damit Browser
+        // die automatische Produktverarbeitung nicht als verspätetes Popup blockieren.
+        if (plan.groups.some(group => group.choice === 'clone' && !plan.journal.get(productFingerprint(group.source, plan.target)))) {
+          const win = window.open('about:blank', '_blank', 'popup=yes,width=1100,height=800');
+          if (!win || win.closed) throw new Error('Produkt-Arbeitsfenster blockiert. Bitte Popups für VTiger zulassen und erneut „Variante übernehmen“ klicken.');
+          worker = { win, uncertain: false };
+          win.document.title = 'VTiger – Produktvarianten werden vorbereitet';
+          win.document.body.textContent = 'Produktvarianten werden automatisch erstellt. Dieses Fenster bitte bis zum Abschluss geöffnet lassen. Die Angebotskopie bleibt im ursprünglichen Fenster.';
         }
         // Vor dem ersten Speichern Quellen und Wiederverwendungen erneut prüfen.
         for (const group of plan.groups) {
@@ -505,7 +516,7 @@
             const existing = group.source.listPrice && plan.groups.find(other => other.resolved
               && other.resolved.listPrice && other.resolved.months === plan.target && sameProduct(other.resolved, group.source)
               && roundMoney(other.resolved.cost) === scalePrice(group.source.cost, group.source.months, plan.target));
-            group.resolved = existing ? existing.resolved : await cloneProduct(group.source, plan.target, plan.decimal, frames, plan.journal, report);
+            group.resolved = existing ? existing.resolved : await cloneProduct(group.source, plan.target, plan.decimal, worker, plan.journal, report);
           }
         }
         assertUnchanged(plan.form, plan.lines);
@@ -520,6 +531,7 @@
         report(error.message + ' Bereits gespeicherte Produktkopien werden beim Fortsetzen wiederverwendet.');
         apply.disabled = false;
       } finally {
+        if (worker && !worker.uncertain && !worker.win.closed) worker.win.close();
         busy = false; close.disabled = false; build.disabled = apply.disabled = applied; lockInputs(applied);
       }
     });
@@ -611,7 +623,6 @@
     .hw24-variant-dialog button{margin:8px 8px 0 0;padding:7px 12px;cursor:pointer}
     .hw24-variant-dialog button:disabled{opacity:.5;cursor:default}
     .hw24-variant-dialog input[type=number]{width:85px}.hw24-variant-dialog select{max-width:300px}
-    .hw24-variant-product-frame{width:100%;height:500px;border:1px solid #9ca3af}
   `;
 
   function inject() {
