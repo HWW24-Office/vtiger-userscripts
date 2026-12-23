@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger Quote Laufzeitvarianten
 // @namespace    hw24.vtiger.quote.variants
-// @version      1.0.3
+// @version      1.0.4
 // @description  Angebotsvarianten mit Produktlaufzeit, EK und dem VK der Quote erstellen
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-quote-variants.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-quote-variants.user.js
@@ -323,15 +323,20 @@
   }
 
   function quoteCostFields(row, number) {
-    // Manche Installationen trennen den gespeicherten EK und dessen Anzeige.
+    // VTiger kann Stück-EK (nur id) und Positions-EK (name) getrennt halten.
     const keyMatches = (field, display = false) => [field.name, field.id].some(key =>
       (display ? /^(?:purchase_?cost|hdnPurchaseCost)\d*_display$/i : /^(?:purchase_?cost|hdnPurchaseCost)\d*$/i).test(key || ''));
-    const storage = [...row.querySelectorAll('input')].filter(field => keyMatches(field));
-    const displays = [...row.querySelectorAll('[id], input[name]')].filter(field => keyMatches(field, true));
-    if (!storage.length || storage.some(field => field.disabled || !field.name)) {
+    const inputs = [...row.querySelectorAll('input')].filter(field => keyMatches(field));
+    const storage = inputs.filter(field => field.name);
+    const unitFields = inputs.filter(field => !field.name);
+    const unit = unitFields[0] || null;
+    const displays = [...row.querySelectorAll('[id], input[name], span.purchaseCost')]
+      .filter(field => keyMatches(field, true) || field.matches('span.purchaseCost'));
+    if (!storage.length || storage.some(field => field.disabled)
+      || unitFields.length > 1 || (unit && (unit.disabled || !storage.some(field => field.name === unit.id)))) {
       throw new Error(`Position ${number}: Das speicherbare Purchase-Cost-Feld konnte nicht erkannt werden. Bitte Feldname/HTML des EK-Felds bereitstellen.`);
     }
-    return { storage, displays };
+    return { storage, displays, unit };
   }
 
   function captureRows(form, decimal) {
@@ -347,12 +352,16 @@
       const description = row.querySelector('textarea[name*="comment"], textarea[id^="comment"]');
       if (!price || !quantity || !name || !description) throw new Error(`Position ${index + 1}: benötigte Angebotsfelder fehlen.`);
       const cost = quoteCostFields(row, index + 1);
-      const oldCost = moneyValue(cost.storage[0].value, decimal);
-      if (cost.storage.some(field => moneyValue(field.value, decimal) !== oldCost)) throw new Error(`Position ${index + 1}: widersprüchliche Purchase-Cost-Felder.`);
+      const oldCost = moneyValue((cost.unit || cost.storage[0]).value, decimal);
+      const costQuantity = cost.unit ? moneyValue(quantity.value, decimal) : null;
+      const expectedStoredCost = cost.unit ? roundMoney(oldCost * costQuantity) : oldCost;
+      if (cost.storage.some(field => roundMoney(moneyValue(field.value, decimal)) !== roundMoney(expectedStoredCost))) {
+        throw new Error(`Position ${index + 1}: Purchase Cost passt nicht zu Stück-EK × Menge. Bitte die Positionswerte prüfen.`);
+      }
       const fields = [...row.querySelectorAll('input, textarea, select')];
       const snapshot = fields.map(field => ({ field, value: field.value, checked: field.checked }));
       return { row, number: index + 1, id: S(idField.value), idField, price, quantity, name, description,
-        oldPrice: moneyValue(price.value, decimal), cost, oldCost, snapshot };
+        oldPrice: moneyValue(price.value, decimal), cost, oldCost, costQuantity, snapshot };
     });
   }
 
@@ -655,7 +664,9 @@
       // Quote-EK pro Stück relativ anpassen: die Quote kann eine andere Währung haben.
       if (source.cost === 0 && product.cost !== 0) throw new Error(`Position ${line.number}: EK-Umrechnung von 0 auf einen Listenpreis nicht bestimmbar. Bitte EK manuell klären.`);
       const ratio = source.cost ? product.cost / source.cost : plan.target / source.months;
-      const costValue = moneyText(line.oldCost * ratio, plan.decimal);
+      const unitCost = roundMoney(line.oldCost * ratio);
+      const costValue = moneyText(line.cost.unit ? unitCost * line.costQuantity : unitCost, plan.decimal);
+      if (line.cost.unit) fields.push([line.cost.unit, moneyText(unitCost, plan.decimal)]);
       for (const costField of line.cost.storage) fields.push([costField, costValue]);
       for (const display of line.cost.displays) if (display.tagName === 'INPUT') fields.push([display, costValue]);
       return { line, fields, costValue };
@@ -685,7 +696,7 @@
     fire(plan.versionField);
     if (plan.versionField.value !== '0') throw new Error('VTiger hat Quote Version überschrieben. Bitte vor dem Speichern auf 0 setzen.');
     for (const { line, fields } of changes) for (const [field, expected] of fields) {
-      const isMoney = field === line.price || line.cost.storage.includes(field) || line.cost.displays.includes(field);
+      const isMoney = field === line.price || field === line.cost.unit || line.cost.storage.includes(field) || line.cost.displays.includes(field);
       const unchanged = isMoney ? moneyValue(field.value, plan.decimal) === moneyValue(expected, plan.decimal) : field.value === expected;
       if (!unchanged) throw new Error(`VTiger hat das Feld ${field.name || field.id} bei der Übernahme verändert. Bitte vor dem Speichern prüfen.`);
     }
