@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger SalesOrder Helper Button
 // @namespace    hw24.salesorder.helper
-// @version      1.5.1
+// @version      1.5.2
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/salesorder-autofill.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/salesorder-autofill.user.js
 // @description  Autofill für POP, Status, Reverse Charge & Produktdaten
@@ -47,8 +47,8 @@
       && d.getDate() === Number(m[1]) ? d : null;
   }
 
-  function extractDurationMonths(txt){
-    const m = txt.match(/^[ \t]*duration in months[ \t]*:[ \t]*(\d{1,3})[ \t]*(?:months?|monate)?[ \t]*\r?$/im);
+  function parseProductDurationMonths(value){
+    const m = T(value).match(/^(\d{1,3})(?:[.,]0+)?(?:\s*(?:months?|monate?))?$/i);
     return m && Number(m[1]) > 0 ? Number(m[1]) : null;
   }
 
@@ -110,11 +110,12 @@
 
   const productMetaCache = new Map();
 
-  async function fetchProductMeta(productId) {
+  async function fetchProductMeta(productId, refresh = false) {
     if (!productId) return {};
-    if (productMetaCache.has(productId)) return productMetaCache.get(productId);
+    if (!refresh && productMetaCache.has(productId)) return productMetaCache.get(productId);
     try {
-      const r = await fetch(`index.php?module=Products&view=Detail&record=${productId}`, { credentials: 'same-origin' });
+      const r = await fetch(`index.php?module=Products&view=Detail&record=${encodeURIComponent(productId)}`, { credentials: 'same-origin' });
+      if (!r.ok) return {};
       const h = await r.text();
       const dp = new DOMParser().parseFromString(h, 'text/html');
       const getVal = label => {
@@ -124,7 +125,10 @@
         const val = dp.getElementById(lab.id.replace('fieldLabel', 'fieldValue'));
         return val ? (val.textContent||'').trim() : '';
       };
-      const meta = { vendor: getVal('vendor'), country: getVal('country') };
+      const meta = {
+        vendor: getVal('vendor'), country: getVal('country'),
+        duration: getVal('duration in months') || getVal('duration') || getVal('laufzeit')
+      };
       productMetaCache.set(productId, meta);
       return meta;
     } catch { return {}; }
@@ -219,14 +223,38 @@
     const rows=[...document.querySelectorAll("tr.lineItemRow[id^='row'],tr.inventoryRow")];
     if(!rows.length){ alert("Keine Positionen gefunden"); return; }
 
+    // Produktlaufzeiten zuerst laden und prüfen, bevor Felder geändert werden.
+    const productIdForRow = r => T(r.querySelector('input[name^="hdnProductId"]')?.value);
+    const positions = rows.map((r, index) => {
+      const ta = r.querySelector('textarea');
+      return { r, ta, index, productId: productIdForRow(r), description: ta?.value };
+    }).filter(p => p.ta);
+    if(!positions.length){ alert("Keine Produktbeschreibungen gefunden"); return; }
+    const durations = new Map();
+    for(const position of positions){
+      if(!durations.has(position.productId)){
+        const meta = await fetchProductMeta(position.productId, true);
+        durations.set(position.productId, parseProductDurationMonths(meta.duration));
+      }
+      position.duration = durations.get(position.productId);
+    }
+    if(positions.some(p => productIdForRow(p.r) !== p.productId || p.ta.value !== p.description || !p.r.isConnected)){
+      alert('Positionen wurden während des Produktabrufs geändert. Bitte Auto-Fill erneut starten. Es wurden keine Felder geändert.');
+      return;
+    }
+    const missing = positions.filter(p => p.duration === null);
+    if(missing.length){
+      alert('Auto-Fill abgebrochen. Die Produktlaufzeit konnte nicht geladen werden oder ist ungültig:\n\n'
+        + missing.map(p => `Position ${p.index+1}: Produkt ${p.productId || '(nicht ausgewählt)'}`).join('\n')
+        + '\n\nBitte Duration in months im jeweiligen Produkt prüfen. Es wurden keine Felder geändert.');
+      return;
+    }
+
     let starts=[], ends=[], cnt=0;
     const durationNotes = [];
     const fallbackStart = addBusinessDays(new Date(), 3);
 
-    for(const [index, r] of rows.entries()){
-      const ta=r.querySelector("textarea");
-      if(!ta) continue;
-
+    for(const { index, ta, duration } of positions){
       let desc=T(ta.value);
 
       const ms=desc.match(/^[ \t]*Service[ \t]*Start[ \t]*:[ \t]*([^\r\n]*)/im);
@@ -234,7 +262,6 @@
       const me=endLines[0];
 
       let start = ms ? parseDateOrNull(ms[1]) : null;
-      const duration = extractDurationMonths(desc);
 
       if(!start){
         start = fallbackStart;
@@ -242,12 +269,8 @@
       }
 
       let end = me ? parseDateOrNull(me[1]) : null;
-      const expectedEnd = addMonthsMinusOneDay(start, duration ?? 12);
-      if(duration === null){
-        durationNotes.push(`Position ${index+1}: Keine gültige "Duration in months"; Laufzeit nicht geprüft.`
-          + (!end ? ' Fehlendes/ungültiges Enddatum mit 12 Monaten ergänzt.' : ''));
-      }
-      const mismatch = duration !== null && endLines.some(line => {
+      const expectedEnd = addMonthsMinusOneDay(start, duration);
+      const mismatch = endLines.some(line => {
         const date = parseDateOrNull(line[1]);
         return !date || fmt(date) !== fmt(expectedEnd);
       });
@@ -333,7 +356,12 @@
     btn.type="button";
     btn.textContent="HW24 Auto-Fill";
     btn.style.cssText="margin-left:8px;background:#1f6feb;color:#fff;border:0;padding:6px 12px;border-radius:4px;cursor:pointer;";
-    btn.onclick=()=>{ runAutofill().catch(e=>alert("Auto-Fill Fehler: "+e.message)); };
+    btn.onclick=async()=>{
+      btn.disabled=true;
+      try { await runAutofill(); }
+      catch(e) { alert("Auto-Fill Fehler: "+e.message); }
+      finally { btn.disabled=false; }
+    };
 
     const target=document.querySelector(".btn-toolbar,.editViewHeader");
     target && target.appendChild(btn);
