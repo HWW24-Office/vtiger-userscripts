@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger LineItem Tools (Unified)
 // @namespace    hw24.vtiger.lineitem.tools
-// @version      2.7.31
+// @version      2.7.32
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-lineitem-tools.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-lineitem-tools.user.js
 // @description  Unified LineItem tools: Meta Overlay, SN Reconciliation, Price Multiplier
@@ -1159,6 +1159,10 @@
       return `${String(date.getDate()).padStart(2,'0')}.${String(date.getMonth()+1).padStart(2,'0')}.${date.getFullYear()}`;
     }
 
+    function isServiceEndBeforeStart(startDate, endDate) {
+      return endDate.split('.').reverse().join('') < startDate.split('.').reverse().join('');
+    }
+
     function parseProductDurationMonths(value) {
       const match = S(value).match(/^(\d{1,3})(?:[.,]0+)?(?:\s*(?:months?|monate?))?$/i);
       return match && Number(match[1]) > 0 ? Number(match[1]) : null;
@@ -1240,10 +1244,13 @@
         alert('Ungültiges Datumsformat. Bitte DD.MM.YYYY verwenden.');
         return;
       }
-      if (endDate !== expectedEnd) {
-        alert(`Datum nicht übernommen: ${months} Monate ab ${startDate} ergeben das Enddatum ${expectedEnd}.\nEingegeben: ${endDate}.\nDie Position wurde nicht geändert.`);
+      if (isServiceEndBeforeStart(startDate, endDate)) {
+        alert('Das Service-Enddatum darf nicht vor dem Startdatum liegen. Die Position wurde nicht geändert.');
         return;
       }
+      if (endDate !== expectedEnd && !confirm(
+        `Abweichende Laufzeit: ${months} Monate ab ${startDate} ergeben das Enddatum ${expectedEnd}.\nEingegeben: ${endDate}.\n\nDas eingegebene Enddatum trotzdem übernehmen?\nOK = ${endDate} übernehmen\nAbbrechen = keine Änderung`
+      )) return;
 
       ta.value = updateServiceDates(ta.value, startDate, endDate);
       fire(ta);
@@ -1287,6 +1294,11 @@
         return;
       }
 
+      if (isServiceEndBeforeStart(startDate, endDate)) {
+        alert('Das Service-Enddatum darf nicht vor dem Startdatum liegen. Keine Position wurde geändert.');
+        return;
+      }
+
       // Alle Positionen prüfen, bevor auch nur eine Beschreibung geändert wird.
       const issues = [];
       positions.forEach(({ number, months }) => {
@@ -1295,10 +1307,9 @@
           issues.push(`Position ${number}: ${months} Monate ab ${startDate} → erwartetes Ende ${expectedEnd}.`);
         }
       });
-      if (issues.length) {
-        alert(`Globales Datum wurde nicht übernommen. Keine Position wurde geändert.\n\nGewählter Zeitraum: ${startDate} bis ${endDate}\n\n${issues.join('\n')}\n\nBitte Laufzeiten bzw. Datumsangaben prüfen. Bei unterschiedlichen Laufzeiten die Enddaten pro Position setzen.`);
-        return;
-      }
+      if (issues.length && !confirm(
+        `Der gewählte Zeitraum weicht von den Produktlaufzeiten ab:\n${startDate} bis ${endDate}\n\n${issues.join('\n')}\n\nDen eingegebenen Zeitraum trotzdem für alle Positionen übernehmen?\nOK = eingegebene Daten übernehmen\nAbbrechen = keine Änderung`
+      )) return;
 
       let count = 0;
 
