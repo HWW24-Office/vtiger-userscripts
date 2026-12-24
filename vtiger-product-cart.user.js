@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger Listenpreis-Produktauswahl
 // @namespace    hw24.vtiger.product.cart
-// @version      1.0.1
+// @version      1.0.2
 // @description  Listenpreisprodukte über mehrere Suchen sammeln und gemeinsam einfügen
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-product-cart.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-product-cart.user.js
@@ -143,9 +143,10 @@
   window.__hw24ProductCart = true;
 
   const cart = new Map();
-  let overlay, resultsBox, cartBox, status, applyButton, searchButton, moreButton, closeButton;
+  let overlay, resultsBox, cartBox, status, applyButton, searchButton, moreButton, closeButton, stopButton;
   let query, searchField, vendor, sla, months, country;
   let busy = false, filterId = '', search = null, products = [];
+  let stopSearch = false;
 
   function el(tag, text, parent) {
     const node = document.createElement(tag);
@@ -189,6 +190,9 @@
     if (!value) {
       applyButton.disabled = !cart.size;
       moreButton.disabled = !search?.more;
+      moreButton.hidden = !search?.more;
+      stopButton.disabled = true;
+      stopButton.hidden = true;
       renderResults();
     }
   }
@@ -201,7 +205,8 @@
     const visible = products.filter(p => norm(p.vendor).includes(norm(vendor.value)) && norm(p.sla).includes(norm(sla.value))
       && norm(p.country).includes(norm(country.value))
       && (!S(months.value) || Number(S(p.months).replace(',', '.')) === Number(months.value)));
-    el('p', `${visible.length} passende Treffer aus ${products.length} geladenen Listenpreisprodukten.`, resultsBox);
+    el('p', `${visible.length} passende Treffer aus ${products.length} geladenen Listenpreisprodukten.`
+      + (search ? (search.more ? ' Suche noch unvollständig.' : ` Suche vollständig: ${search.page - 1} Ergebnisseite(n) geprüft.`) : ''), resultsBox);
     for (const p of visible) {
       const row = el('div', undefined, resultsBox); row.className = 'hw24-cart-item';
       el('strong', p.name, row);
@@ -236,23 +241,31 @@
       products = []; renderResults();
     }
     lock(true);
+    stopSearch = false;
+    stopButton.hidden = false;
+    stopButton.disabled = false;
     try {
       if (!filterId) filterId = allView(await request({ module: 'Products', view: 'List' }));
-      message(`Suche „${search.term}“, Seite ${search.page} …`);
-      const result = readPage(await request({ module: 'Products', view: 'List', viewname: filterId, page: String(search.page),
-        search_params: JSON.stringify([[[search.field, 'c', search.term], ['cf_2205', 'e', '1'], ['discontinued', 'e', '1']]]) }));
-      if (result.ids.some(id => search.seen.has(id))) throw new Error('VTiger wiederholt eine Ergebnisseite. Bitte eine neue Suche starten.');
-      const batch = [];
-      for (const [index, id] of result.ids.entries()) {
-        message(`Seite ${search.page}: Produktdaten ${index + 1}/${result.ids.length} laden …`);
-        const p = await product(id);
-        if (p.listPrice && p.active) batch.push(p);
+      while (search.more && !stopSearch) {
+        message(`Suche „${search.term}“, Seite ${search.page} – bisher ${search.seen.size} Produkte geprüft …`);
+        const result = readPage(await request({ module: 'Products', view: 'List', viewname: filterId, page: String(search.page),
+          search_params: JSON.stringify([[[search.field, 'c', search.term], ['cf_2205', 'e', '1'], ['discontinued', 'e', '1']]]) }));
+        if (result.ids.some(id => search.seen.has(id))) throw new Error('VTiger wiederholt eine Ergebnisseite. Bitte eine neue Suche starten.');
+        const batch = [];
+        for (const [index, id] of result.ids.entries()) {
+          message(`${stopSearch ? 'Anhalten nach dieser Seite. ' : ''}Seite ${search.page}: Produktdaten ${index + 1}/${result.ids.length} – bisher ${search.seen.size} Produkte geprüft …`);
+          const p = await product(id);
+          if (p.listPrice && p.active) batch.push(p);
+        }
+        // Erst eine vollständig geladene Seite übernehmen, damit Wiederholen möglich bleibt.
+        result.ids.forEach(id => search.seen.add(id));
+        products.push(...batch); search.page++; search.more = result.more;
+        renderResults();
       }
-      // Erst eine vollständig geladene Seite übernehmen, damit Wiederholen möglich bleibt.
-      result.ids.forEach(id => search.seen.add(id));
-      products.push(...batch); search.page++; search.more = result.more;
-      message(result.more ? 'Seite geladen. „Weitere Treffer“ lädt die nächste Seite; Filter gelten für alle bisher geladenen Treffer.' : 'Suche vollständig geladen.');
-    } catch (error) { message(error.message, true); }
+      message(search.more
+        ? `Suche angehalten – noch unvollständig. ${search.page - 1} Seite(n), ${search.seen.size} Produkte geprüft. Mit „Suche fortsetzen“ geht es weiter.`
+        : `Suche vollständig: Alle ${search.page - 1} Ergebnisseite(n) zum Suchbegriff „${search.term}“ durchsucht, ${search.seen.size} Produkte geprüft. Die Filter gelten jetzt für das vollständige Suchergebnis.`);
+    } catch (error) { message(`Suche unvollständig: ${error.message} Bereits geladene Treffer und die Auswahl bleiben erhalten.`, true); }
     finally { lock(false); }
   }
 
@@ -313,16 +326,21 @@
     }
     query = input('Suchbegriff', controls);
     searchButton = button('Suchen', controls, () => searchProducts(true));
+    stopButton = button('Suche anhalten', controls, () => {
+      stopSearch = true; stopButton.disabled = true;
+      message('Die Suche wird nach der aktuellen Ergebnisseite angehalten.');
+    });
+    stopButton.hidden = true; stopButton.disabled = true;
     query.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); searchProducts(true); } };
     const filters = el('div', undefined, panel);
-    el('span', 'Geladene Treffer filtern: ', filters);
+    el('span', 'Suchergebnis filtern: ', filters);
     vendor = input('Anbieter', filters); sla = input('SLA', filters); months = input('Monate', filters, 'number'); months.min = '1';
     country = input('Country', filters);
     [vendor, sla, months, country].forEach(node => { node.oninput = renderResults; });
     const columns = el('div', undefined, panel); columns.className = 'hw24-cart-columns';
     const left = el('div', undefined, columns); el('h3', 'Suchergebnisse', left);
     resultsBox = el('div', undefined, left); resultsBox.className = 'hw24-cart-scroll';
-    moreButton = button('Weitere Treffer', left, () => searchProducts(false)); moreButton.disabled = true;
+    moreButton = button('Suche fortsetzen', left, () => searchProducts(false)); moreButton.disabled = true; moreButton.hidden = true;
     cartBox = el('div', undefined, columns); cartBox.className = 'hw24-cart-scroll';
     status = el('p', '', panel); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     const footer = el('div', undefined, panel);
