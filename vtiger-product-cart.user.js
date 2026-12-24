@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VTiger Listenpreis-Produktauswahl
 // @namespace    hw24.vtiger.product.cart
-// @version      1.0.0
+// @version      1.0.1
 // @description  Listenpreisprodukte über mehrere Suchen sammeln und gemeinsam einfügen
 // @updateURL    https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-product-cart.user.js
 // @downloadURL  https://raw.githubusercontent.com/HWW24-Office/vtiger-userscripts/main/vtiger-product-cart.user.js
@@ -144,7 +144,7 @@
 
   const cart = new Map();
   let overlay, resultsBox, cartBox, status, applyButton, searchButton, moreButton, closeButton;
-  let query, searchField, vendor, sla, months;
+  let query, searchField, vendor, sla, months, country;
   let busy = false, filterId = '', search = null, products = [];
 
   function el(tag, text, parent) {
@@ -199,6 +199,7 @@
     if (!resultsBox) return;
     resultsBox.replaceChildren();
     const visible = products.filter(p => norm(p.vendor).includes(norm(vendor.value)) && norm(p.sla).includes(norm(sla.value))
+      && norm(p.country).includes(norm(country.value))
       && (!S(months.value) || Number(S(p.months).replace(',', '.')) === Number(months.value)));
     el('p', `${visible.length} passende Treffer aus ${products.length} geladenen Listenpreisprodukten.`, resultsBox);
     for (const p of visible) {
@@ -316,7 +317,8 @@
     const filters = el('div', undefined, panel);
     el('span', 'Geladene Treffer filtern: ', filters);
     vendor = input('Anbieter', filters); sla = input('SLA', filters); months = input('Monate', filters, 'number'); months.min = '1';
-    [vendor, sla, months].forEach(node => { node.oninput = renderResults; });
+    country = input('Country', filters);
+    [vendor, sla, months, country].forEach(node => { node.oninput = renderResults; });
     const columns = el('div', undefined, panel); columns.className = 'hw24-cart-columns';
     const left = el('div', undefined, columns); el('h3', 'Suchergebnisse', left);
     resultsBox = el('div', undefined, left); resultsBox.className = 'hw24-cart-scroll';
